@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>SmartLAN Dashboard</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/socket.io/4.6.1/socket.io.min.js"></script>
+</head>
+<body>
+    <header>
+        <h1>SmartLAN Dashboard</h1>
+        <p>Control de la computadora remota en LAN</p>
+    </header>
+
+    <main>
+        <section class="pin-section">
+            <h2>PIN de conexión:</h2>
+            <p id="pinDisplay">123456</p>
+            <button id="generatePin">Generar PIN</button>
+        </section>
+
+        <section class="control-section">
+            <h2>Controles del host</h2>
+            <button id="viewScreen" disabled>Ver Pantalla</button>
+            <button id="controlHost" disabled>Controlar Host</button>
+            <button id="extendSession" disabled>Extender Sesión</button>
+            <button id="revokeAccess" disabled>Revocar Acceso</button>
+        </section>
+
+        <section class="status-section">
+            <h2>Estado:</h2>
+            <p id="status">Esperando conexión del host...</p>
+            <p id="timer">Tiempo restante: 00:30:00</p>
+        </section>
+
+        <section class="hosts-section">
+            <h2>Hosts detectados en la LAN:</h2>
+            <ul id="hostsList" style="list-style:none; padding:0; margin:0;"></ul>
+        </section>
+
+        <section class="screen-section">
+            <div style="display:flex; align-items:center; gap:12px;">
+                <h2 style="margin:0;">Pantalla remota:</h2>
+                <button id="fullscreenBtn" style="padding: 8px 12px; background: #007bff; color: white; border: none; border-radius: 4px; cursor: pointer; display: none;">Pantalla Completa</button>
+            </div>
+            <div style="position: relative; display: inline-block; width: 100%; margin-top:8px;">
+                <canvas id="remoteScreen" width="640" height="360" style="width: 100%; border: 1px solid #ccc; cursor: crosshair; display: block;"></canvas>
+            </div>
+        </section>
+    </main>
+
+    <footer>
+        <p>Proyecto de Fundamentos de Redes y Telecomunicaciones</p>
+    </footer>
+
+    <script src="/static/js/dashboard.js"></script>
+</body>
+</html>

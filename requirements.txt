@@ -1,0 +1,9 @@
+Flask
+Flask-SocketIO
+eventlet
+PyAutoGUI
+mss
+Pillow
+python-socketio
+opencv-python
+pyinstaller

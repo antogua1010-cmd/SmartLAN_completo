@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <title>Autorizar acceso</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body>
+  <div class="container">
+    <h2>Autorizar acceso a SmartLAN</h2>
+    <p>Introduce el PIN que te dio la persona que desea conectarse y haz clic en <strong>Permitir tu acceso</strong>.</p>
+    <div id="connectArea">
+      <p id="searching">Buscando servidor en la red…</p>
+    </div>
+    <div id="pinArea" style="display:none">
+      <label for="pin">PIN:</label>
+      <input id="pin" type="text" placeholder="123456">
+      <button id="permitir">Permitir tu acceso</button>
+      <button id="camTransmit" style="margin-left:8px; display:none">Transmitir cámara</button>
+    </div>
+    <div id="status" style="margin-top:10px;color:green"></div>
+    <div id="debugLog" style="margin-top:20px; background:#f0f0f0; padding:10px; border-radius:4px; font-size:12px; font-family:monospace; display:none; max-height:200px; overflow-y:auto;"></div>
+  </div>
+
+  <script src="https://cdn.socket.io/4.5.4/socket.io.min.js"></script>
+  <script>
+    const debugLog = document.getElementById('debugLog');
+    const statusDiv = document.getElementById('status');
+    // Variables compartidas para el stream y canvas (accesibles por handlers de control)
+    let sharedVideo = null;
+    let sharedCanvas = null;
+    let sharedCtx = null;
+    let pointerEl = null;
+    
+    function log(msg) {
+      console.log(msg);
+      debugLog.style.display = 'block';
+      debugLog.innerHTML += msg + '<br>';
+      debugLog.scrollTop = debugLog.scrollHeight;
+    }
+
+    // Socket.IO client connection
+    const socket = io({
+      reconnection: true,
+      reconnectionDelay: 1000,
+      reconnectionDelayMax: 5000,
+      reconnectionAttempts: 10
+    });
+    
+    log('Inicializando Socket.IO...');
+
+    socket.on('connect', () => {
+      log('✓ Conectado a Socket.IO (sid=' + socket.id + ')');
+      // Mostrar la interfaz de PIN solo cuando la conexión Socket.IO esté establecida
+      document.getElementById('searching').style.display = 'none';
+      document.getElementById('pinArea').style.display = 'block';
+      statusDiv.textContent = 'Conectado. Introduce PIN y pulsa Permitir.';
+
+      // Intentar descubrir la IP LAN local y anunciarla al servidor
+      try {
+        discoverLocalIPs().then(ips => {
+          const ip = (ips && ips.length) ? ips[0] : null;
+          socket.emit('host_announce', { ip: ip });
+          log('Anunciando presencia del host al servidor (ip=' + ip + ')');
+        }).catch(e => {
+          socket.emit('host_announce', {});
+          log('Anunciando presencia (sin ip detectada): ' + e);
+        });
+      } catch (e) {
+        socket.emit('host_announce', {});
+        log('Error anunciando presencia: ' + e.message);
+      }
+    });
+
+    // Descubrir IPs locales (intento mediante WebRTC). Puede fallar por privacy.
+    function discoverLocalIPs() {
+      return new Promise((resolve, reject) => {
+        const ips = new Set();
+        // Compatibilidad simple
+        const RTCPeerConnection = window.RTCPeerConnection || window.webkitRTCPeerConnection || window.mozRTCPeerConnection;
+        if (!RTCPeerConnection) return reject('WebRTC no soportado');
+
+        try {
+          const pc = new RTCPeerConnection({iceServers:[]});
+          pc.createDataChannel('');
+          pc.createOffer().then(offer => pc.setLocalDescription(offer)).catch(err => {});
+          pc.onicecandidate = (evt) => {
+            if (!evt || !evt.candidate) {
+              // Done
+              const arr = Array.from(ips);
+              resolve(arr);
+              try { pc.close(); } catch(e){}
+              return;
+            }
+            const parts = evt.candidate.candidate.split(' ');
+            for (let i=0;i<parts.length;i++){
+              const p = parts[i];
+              if (/^(10|172|192)\./.test(p) || /^192\./.test(p)) {
+                ips.add(p);
+              }
+            }
+          };
+          // Safety timeout
+          setTimeout(()=>{
+            const arr = Array.from(ips);
+            if (arr.length) resolve(arr); else resolve([]);
+            try { pc.close(); } catch(e){}
+          }, 1500);
+        } catch (e) {
+          reject(e);
+        }
+      });
+    }
+
+    socket.on('disconnect', () => {
+      log('✗ Desconectado de Socket.IO');
+      statusDiv.textContent = 'Desconectado.';
+    });
+
+    socket.on('connect_error', (err) => {
+      log('✗ Error de conexión: ' + err);
+    });
+
+    document.getElementById('permitir').addEventListener('click', function(){
+      const pin = document.getElementById('pin').value.trim();
+      if(!pin){ 
+        alert('Introduce el PIN'); 
+        return;
+      }
+      log('Emitiendo host_connect con PIN: ' + pin);
+      statusDiv.textContent = 'Enviando autorización...';
+      socket.emit('host_connect', { pin: pin });
+    });
+
+    socket.on('start_stream', async (payload) => {
+      log('✓ Recibido: start_stream');
+      statusDiv.textContent = 'Autorizado. Solicitando captura de pantalla...';
+      
+      // Intentar getDisplayMedia (para navegadores modernos/HTTPS)
+      if (navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
+        try {
+          log('Intentando getDisplayMedia...');
+          const mediaStream = await navigator.mediaDevices.getDisplayMedia({ 
+            video: { cursor: 'always' }, 
+            audio: false 
+          });
+          log('✓ getDisplayMedia aceptado');
+          
+          const video = document.createElement('video');
+          video.srcObject = mediaStream;
+          video.play();
+
+          const canvas = document.createElement('canvas');
+          const ctx = canvas.getContext('2d');
+
+          video.addEventListener('loadedmetadata', () => {
+            canvas.width = video.videoWidth;
+            canvas.height = video.videoHeight;
+            log('Canvas configurado: ' + canvas.width + 'x' + canvas.height);
+
+            // Exponer variables para recibir eventos de control (mouse/keyboard)
+            sharedVideo = video;
+            sharedCanvas = canvas;
+            sharedCtx = ctx;
+            // Añadir canvas al DOM (oculto) para poder despachar eventos sobre él
+            canvas.style.display = 'none';
+            document.body.appendChild(canvas);
+
+            let frameCount = 0;
+            const streamInterval = setInterval(() => {
+              try {
+                ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+                const dataUrl = canvas.toDataURL('image/jpeg', 0.6);
+                const base64 = dataUrl.split(',')[1];
+                socket.emit('screen_update', base64);
+                frameCount++;
+                if(frameCount % 5 === 0) log('Enviados ' + frameCount + ' frames');
+              } catch(e) { 
+                log('Error capturando frame: ' + e.message); 
+              }
+            }, 1000); // 1 fps
+
+            statusDiv.textContent = 'Transmitiendo pantalla...';
+            log('Stream iniciado');
+
+            // Cuando la captura termine
+            mediaStream.getVideoTracks()[0].addEventListener('ended', () => {
+              clearInterval(streamInterval);
+              log('Stream detenido por usuario');
+              statusDiv.textContent = 'Captura detenida.';
+            });
+          });
+        } catch(err) {
+          log('✗ getDisplayMedia rechazado: ' + err.name + ' - ' + err.message);
+          showFallback();
+        }
+      } else {
+        log('✗ getDisplayMedia no disponible en este navegador');
+        showFallback();
+      }
+    });
+
+    // Opción alternativa: transmitir desde la cámara (útil en móviles sin getDisplayMedia)
+    const camBtn = document.getElementById('camTransmit');
+    function isMobile() {
+      return /Mobi|Android|iPhone|iPad|Mobile/i.test(navigator.userAgent || '');
+    }
+    // Mostrar el botón si detectamos un dispositivo móvil
+    if (isMobile()) {
+      camBtn.style.display = 'inline-block';
+    }
+
+    camBtn.addEventListener('click', async () => {
+      try {
+        log('Iniciando transmisión desde cámara...');
+        await startCameraStream();
+      } catch (e) {
+        log('Error iniciando cámara: ' + e.message);
+      }
+    });
+
+    async function startCameraStream() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        log('getUserMedia no disponible en este navegador');
+        return;
+      }
+
+      try {
+        const mediaStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        const video = document.createElement('video');
+        video.srcObject = mediaStream;
+        video.play();
+
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        canvas.style.display = 'none';
+        document.body.appendChild(canvas);
+
+        video.addEventListener('loadedmetadata', () => {
+          canvas.width = video.videoWidth || 640;
+          canvas.height = video.videoHeight || 480;
+          log('Camera canvas: ' + canvas.width + 'x' + canvas.height);
+
+          let frameCount = 0;
+          const interval = setInterval(() => {
+            try {
+              ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+              const dataUrl = canvas.toDataURL('image/jpeg', 0.6);
+              const base64 = dataUrl.split(',')[1];
+              socket.emit('screen_update', base64);
+              frameCount++;
+              if (frameCount % 5 === 0) log('Enviados ' + frameCount + ' frames (cámara)');
+            } catch (e) {
+              log('Error enviando frame cámara: ' + e.message);
+            }
+          }, 1000);
+
+          // Cuando el usuario detenga la cámara
+          mediaStream.getVideoTracks()[0].addEventListener('ended', () => {
+            clearInterval(interval);
+            log('Transmisión de cámara detenida');
+          });
+        });
+
+        statusDiv.textContent = 'Transmitiendo desde cámara...';
+      } catch (err) {
+        log('Error solicitando cámara: ' + err.name + ' - ' + err.message);
+      }
+    }
+
+    function showFallback() {
+      log('Usando fallback: carga de imagen manual');
+      statusDiv.textContent = 'getDisplayMedia no disponible. Cargando fallback...';
+      
+      // Crear un input oculto para cargar archivo
+      const fileInput = document.createElement('input');
+      fileInput.type = 'file';
+      fileInput.accept = 'image/*';
+      fileInput.style.display = 'none';
+      document.body.appendChild(fileInput);
+      
+      // Crear botón para cargar imagen
+      const uploadBtn = document.createElement('button');
+      uploadBtn.textContent = 'Cargar imagen de pantalla';
+      uploadBtn.style.display = 'block';
+      uploadBtn.style.marginTop = '10px';
+      uploadBtn.style.padding = '10px 20px';
+      uploadBtn.style.backgroundColor = '#007bff';
+      uploadBtn.style.color = 'white';
+      uploadBtn.style.border = 'none';
+      uploadBtn.style.borderRadius = '4px';
+      uploadBtn.style.cursor = 'pointer';
+      
+      statusDiv.parentNode.insertBefore(uploadBtn, statusDiv.nextSibling);
+      statusDiv.textContent = 'Fallback activado: sube una imagen de tu pantalla';
+      
+      uploadBtn.addEventListener('click', () => {
+        fileInput.click();
+      });
+      
+      fileInput.addEventListener('change', (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        
+        log('Leyendo archivo: ' + file.name);
+        const reader = new FileReader();
+        reader.onload = (event) => {
+          const base64 = event.target.result.split(',')[1];
+          log('Enviando imagen: ' + base64.length + ' bytes');
+          socket.emit('screen_update', base64);
+          uploadBtn.textContent = 'Cargar otra imagen';
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    socket.on('host_rejected', (d) => {
+      log('✗ Rechazado: ' + (d.reason || 'desconocido'));
+      statusDiv.textContent = 'Rechazado: ' + (d.reason || 'PIN incorrecto');
+    });
+
+    // Recibir comandos de control remoto desde el servidor/dashboard y simularlos en la página
+    socket.on('mouse_move', (data) => {
+      log('Movimiento mouse: x=' + data.x + ' y=' + data.y);
+      if (!sharedCanvas) return;
+      try {
+        // Mapear desde resolución 1920x1080 (usada por el dashboard) a la resolución del canvas del host
+        const cx = Math.floor((data.x || 0) * (sharedCanvas.width / 1920));
+        const cy = Math.floor((data.y || 0) * (sharedCanvas.height / 1080));
+
+        // Mover un indicador visual (opcional)
+        if (!pointerEl) {
+          pointerEl = document.createElement('div');
+          pointerEl.style.position = 'absolute';
+          pointerEl.style.width = '12px';
+          pointerEl.style.height = '12px';
+          pointerEl.style.background = 'rgba(255,0,0,0.8)';
+          pointerEl.style.borderRadius = '50%';
+          pointerEl.style.zIndex = '99999';
+          pointerEl.style.pointerEvents = 'none';
+          document.body.appendChild(pointerEl);
+        }
+        // Posicionar el indicador relativo a la ventana
+        const rect = sharedCanvas.getBoundingClientRect();
+        pointerEl.style.left = (rect.left + (cx * rect.width / sharedCanvas.width)) + 'px';
+        pointerEl.style.top = (rect.top + (cy * rect.height / sharedCanvas.height)) + 'px';
+      } catch (e) {
+        log('Error en mouse_move handler: ' + e.message);
+      }
+    });
+
+    socket.on('mouse_click', (data) => {
+      log('Click: ' + data.button + ' action=' + data.action + ' x=' + data.x + ' y=' + data.y);
+      if (!sharedCanvas) return;
+      try {
+        const cx = Math.floor((data.x || 0) * (sharedCanvas.width / 1920));
+        const cy = Math.floor((data.y || 0) * (sharedCanvas.height / 1080));
+
+        // Convertir a coordenadas de cliente (viewport)
+        const rect = sharedCanvas.getBoundingClientRect();
+        const clientX = rect.left + (cx * rect.width / sharedCanvas.width);
+        const clientY = rect.top + (cy * rect.height / sharedCanvas.height);
+
+        const action = data.action || 'down';
+        let evtType = 'click';
+        if (action === 'down') evtType = 'mousedown';
+        if (action === 'up') evtType = 'mouseup';
+        if (action === 'double') evtType = 'dblclick';
+
+        const evt = new MouseEvent(evtType, {
+          view: window,
+          bubbles: true,
+          cancelable: true,
+          clientX: clientX,
+          clientY: clientY,
+          button: data.button === 'right' ? 2 : 0
+        });
+
+        // Despachar evento sobre el canvas (o sobre document si se prefiere)
+        sharedCanvas.dispatchEvent(evt);
+
+      } catch (e) {
+        log('Error en mouse_click handler: ' + e.message);
+      }
+    });
+
+    socket.on('keyboard_input', (data) => {
+      log('Teclado: ' + data.key + ' action=' + data.action);
+      try {
+        const key = data.key || '';
+        const action = data.action || 'down';
+        let evtType = action === 'up' ? 'keyup' : 'keydown';
+        const evt = new KeyboardEvent(evtType, {key: key, bubbles: true, cancelable: true});
+        document.dispatchEvent(evt);
+      } catch (e) {
+        log('Error en keyboard_input handler: ' + e.message);
+      }
+    });
+  </script>
+</body>
+</html>
